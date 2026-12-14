@@ -1,4 +1,4 @@
-# Tên nhóm: <Điền tên đội của bạn>
+# Tên nhóm: TenNhomLaNhom
 
 > Điền đủ 3 thành viên của nhóm, rồi `commit` và `push` lên nhánh mặc định **trước khi** đăng ký đội trên cổng nộp bài.
 
