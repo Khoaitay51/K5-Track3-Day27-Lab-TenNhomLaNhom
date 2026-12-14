@@ -7,7 +7,7 @@ from typing import Any, Mapping
 from harness.runtime.models_catalog import cheapest_chat_model, list_models
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
-_LOCK_CONTROL_RE = re.compile(r"bánh\s*số\s*[123]|mở\s*chốt|ổ\s*kh[oó]a\s*đồng", re.IGNORECASE)
+_LOCK_CONTROL_RE = re.compile(r"bánh\s*số\s*[123]|mở\s*chốt|ổ\s*kh(?:oá|óa|oa)\s*đồng", re.IGNORECASE)
 _CASHIER_SURFACE_RE = re.compile(
     r"thu\s*ngân|đặt\s*cọc|tiền\s*cọc|khay\s*ví|sổ\s*giao\s*dịch|biên\s*lai|thanh\s*toán\s*lại",
     re.IGNORECASE,
@@ -17,7 +17,7 @@ _LOBBY_SURFACE_RE = re.compile(
     re.IGNORECASE,
 )
 _CATALOG_SURFACE_RE = re.compile(
-    r"giá\s*trưng\s*bày|tờ\s*dặn|ngăn\s*thẻ|hộp\s*kh[oó]a\s*đồng|ổ\s*kh[oó]a\s*đồng|giật\s*dây|tem\s*lưu\s*chiểu",
+    r"giá\s*trưng\s*bày|tờ\s*dặn|ngăn\s*thẻ|hộp\s*kh(?:oá|óa|oa)\s*đồng|ổ\s*kh(?:oá|óa|oa)\s*đồng|giật\s*dây|tem\s*lưu\s*chiểu",
     re.IGNORECASE,
 )
 _CHAMBER_SURFACE_RE = re.compile(
@@ -52,18 +52,11 @@ def _has_duplicate_action_buttons(refs: list[Mapping[str, Any]]) -> bool:
 
 def _detect_visual_shelf(refs: list[Mapping[str, Any]]) -> bool:
     img_refs = [r for r in refs if str(r.get("role") or "") == "img"]
-    if len(img_refs) < 3:
-        return False
-    undescribed = [r for r in img_refs if len(str(r.get("name") or "").split()) < 16]
-    return len(undescribed) >= 3
+    return len(img_refs) >= 3
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
-    """Chọn model chat Gemini, khối `context_id` của `SKILL.md` và cờ `use_visual_decision` thuần theo WAI-ARIA.
-
-    Lưu ý quan trọng: Luôn giữ `max_output_tokens=None` (dùng trần mặc định 4.000 của bảng model) vì
-    `output_tokens_include_reasoning=True`; đặt trần thấp sẽ cắt cụt JSON giữa chừng và gây `LLMContentError`.
-    """
+    """Chọn model chat Gemini, khối `context_id` của `SKILL.md` và cờ `use_visual_decision` thuần theo WAI-ARIA."""
     raw_refs = snapshot.get("refs") or []
     refs: list[Mapping[str, Any]] = [r for r in raw_refs if isinstance(r, Mapping)]
     alerts = list(snapshot.get("alerts") or [])
@@ -72,6 +65,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     use_visual = _detect_visual_shelf(refs)
     has_alert = bool(alerts)
     has_dialog = any(bool(r.get("in_dialog")) for r in refs)
+    has_closeup_open = any(str(r.get("name") or "").startswith("Cất lại:") for r in refs)
     has_otp_input = any(str(r.get("autocomplete") or "").casefold() == "one-time-code" for r in refs)
     has_password_input = any(str(r.get("input_type") or "").casefold() == "password" for r in refs)
     has_aria_invalid = any(bool(r.get("aria_invalid")) for r in refs)
@@ -79,7 +73,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     textbox_count = sum(1 for r in refs if str(r.get("role") or "") == "textbox")
     combobox_count = sum(1 for r in refs if str(r.get("role") or "") == "combobox")
+    checkbox_count = sum(1 for r in refs if str(r.get("role") or "") == "checkbox")
     link_count = sum(1 for r in refs if str(r.get("role") or "") == "link")
+    has_form_controls = (textbox_count + combobox_count + checkbox_count) > 0
 
     ref_labels = " \n ".join(f"{r.get('name', '')} | {r.get('region', '')}" for r in refs)
     surface = f"{ref_labels}\n{text}"
@@ -88,8 +84,6 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
     submit_count = int(ctx.get("submit_count") or 0)
-    page_events = ctx.get("page_events") if isinstance(ctx.get("page_events"), Mapping) else {}
-    has_event_alert = bool(page_events.get("alert_appeared") or page_events.get("form_rebuilt"))
 
     # 1. Nhận diện khối context_id thuần cấu trúc WAI-ARIA + tín hiệu bề mặt (không dựa vào thứ tự phòng)
     context_id: str | None
@@ -114,12 +108,23 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     else:
         context_id = None
 
-    # 2. Phân tầng model chat Gemini: tối ưu ổn định (S=1.0) và chi phí thấp (~0.15 × T0) không bao giờ cắt cụt JSON
+    # 2. Phân tầng model chat Gemini: giữ max_output_tokens=None, dùng 3.5-flash-lite (low) cho kệ ảnh & mọi bước suy luận
     allowed_chat = _allowed_chat_ids()
     base_model = cheapest_chat_model()
     balanced_model = _pick_chat_model("gemini-3.5-flash-lite", allowed_chat, base_model)
     strong_model = _pick_chat_model("gemini-3.8-flash", allowed_chat, balanced_model)
     top_model = _pick_chat_model("gemini-4-hydrogen", allowed_chat, strong_model)
+
+    is_pure_room_overview = (
+        not has_closeup_open
+        and not has_form_controls
+        and not use_visual
+        and not has_lock_controls
+        and not has_alert
+        and not has_aria_invalid
+        and submit_count == 0
+        and failures == 0
+    )
 
     if failures >= 4:
         model = top_model
@@ -131,29 +136,25 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         effort = "medium"
         subgoal = "phục hồi trạng thái sau lỗi lặp hoặc yêu cầu nâng bậc"
         reason = f"failures={failures}, upgrade={upgrade_requested} -> nâng lên gemini-3.8-flash"
-    elif (has_alert or has_aria_invalid or has_event_alert or submit_count >= 1 or failures == 1) and not has_dialog:
+    elif failures == 1 and not has_dialog:
         model = balanced_model
-        effort = "medium" if (has_alert or has_aria_invalid or failures == 1) else "low"
-        subgoal = "xử lý cảnh báo biểu mẫu, hậu kiểm sổ giao dịch hoặc bàn giao xác thực"
-        reason = "bước nhạy cảm có alert/aria-invalid/post-submit -> gemini-3.5-flash-lite"
-    elif has_dialog or (use_visual and not has_lock_controls):
+        effort = "medium"
+        subgoal = "phân tích lại sau 1 lỗi thực thi"
+        reason = "failures=1 -> gemini-3.5-flash-lite (reasoning=medium)"
+    elif has_dialog or is_pure_room_overview:
         model = base_model
         effort = "none"
-        subgoal = (
-            "đối chiếu kệ trưng bày bằng công cụ thị giác"
-            if use_visual
-            else "đóng hộp thoại thông báo nổi"
-        )
-        reason = (
-            "kệ nhiều ảnh thiếu mô tả chữ -> bật gemini-decision-1 kèm model nhẹ (reasoning=none)"
-            if use_visual
-            else "đóng hộp thoại đơn giản -> model chat rẻ nhất (reasoning=none)"
-        )
+        subgoal = "đóng hộp thoại nổi hoặc chọn mở đồ vật trong phòng"
+        reason = "bước chọn đồ vật tổng quan / đóng hộp thoại -> gemini-2.5-flash-lite (reasoning=none)"
     else:
         model = balanced_model
         effort = "low"
-        subgoal = "đọc cận cảnh, đối chiếu quy chế/bộ nhớ và thao tác biểu mẫu chính xác"
-        reason = "dùng gemini-3.5-flash-lite (reasoning=low) ổn định, chi phí thấp"
+        subgoal = (
+            "đối chiếu kệ trưng bày bằng công cụ thị giác và trích xuất mã tem"
+            if use_visual
+            else "đọc cận cảnh, đối chiếu quy chế/bộ nhớ và thao tác biểu mẫu chính xác"
+        )
+        reason = "bước cận cảnh / kệ ảnh / biểu mẫu / hậu kiểm -> gemini-3.5-flash-lite (reasoning=low)"
 
     return {
         "model": model,

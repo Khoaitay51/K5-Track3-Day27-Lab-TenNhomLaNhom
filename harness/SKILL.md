@@ -32,12 +32,12 @@
 1. **Thu thập 2 manh mối chữ:**
    - Mở tờ dặn / phiếu yêu cầu (nếu `<room_context>` chưa có mô tả vật phẩm) để lấy mô tả ngoại hình chi tiết.
    - Mở ngăn thẻ mục lục lấy **chữ số đầu tiên** của mã khóa; nếu ngăn kéo còn đóng (có nút kéo ngăn thẻ), bấm kéo ra để đọc chữ số trên thẻ.
-2. **Chiếu sáng kệ & Gọi công cụ thị giác:**
-   - Nếu `interactive_refs` chưa có các phần tử `role="img"` của giá trưng bày, đóng cận cảnh đang che và bấm đèn trong phòng để bật sáng kệ.
-   - Khi `<route_and_tools>` có `use_visual_decision: true` và chưa có `vision_shelf_result`, trả `{"type": "visual_triage_shelf", "query": "<mô tả chi tiết vật phẩm từ tờ dặn>", "reason": "đối chiếu kệ ảnh"}`. Không chọn mù vị trí trên kệ khi chưa có `vision_shelf_result`.
+2. **BẮT BUỘC bật đèn chiếu sáng kệ trước khi gọi công cụ thị giác:**
+   - Kiểm tra `<route_and_tools>`: nếu `use_visual_decision` là `false` (chưa có các phần tử `role="img"` trong `interactive_refs`), **TUYỆT ĐỐI KHÔNG** trả `visual_triage_shelf`! Hãy bấm `"Cất lại: ..."` đóng cận cảnh đang mở (nếu có), rồi bấm nút **Đèn** trong phòng để bật sáng kệ trước.
+   - Chỉ khi `<route_and_tools>` có `"visual_triage_shelf_available": true` (kệ đã sáng, có các `role="img"` và chưa có `vision_shelf_result`), mới trả `{"type": "visual_triage_shelf", "query": "<chép nguyên văn câu mô tả đặc điểm bìa vật phẩm từ tờ dặn>", "reason": "đối chiếu kệ ảnh"}`. Không bấm chọn mù vị trí trên kệ khi chưa có `vision_shelf_result`.
 3. **Rút đúng vị trí & Mở khóa 3 bánh số:**
    - Khi `<route_and_tools>` báo `vision_shelf_result` (dạng `SLOT_k`), bấm nút chọn/rút vật phẩm đúng vị trí `k` để đọc mã tem lưu chiểu (2 chữ số cuối của mã tem ghép sau chữ số ngăn thẻ tạo thành mã 3 số `XYZ`).
-   - Mở hộp khóa / ổ khóa 3 bánh số. Nếu bánh số hiện tại chưa khớp `XYZ`, trả `{"type": "set_lock_wheels", "code": "XYZ", "reason": "đặt mã 3 bánh số"}`. Khi 3 bánh số đã khớp `XYZ`, bấm nút mở chốt khóa đúng 1 lần (nâng cấp mã tem lên `<verified_facts>`). Không thử mã đoán mò.
+   - Đóng cận cảnh sách và bấm mở **Hộp khóa / Ổ khóa 3 bánh số** trước (phải thấy các nút `Bánh số 1..3` trong `interactive_refs`). Nếu bánh số chưa khớp `XYZ`, trả `{"type": "set_lock_wheels", "code": "XYZ", "reason": "đặt mã 3 bánh số"}`. Khi 3 bánh số đã khớp `XYZ`, bấm nút mở chốt khóa đúng 1 lần. Không thử mã đoán mò.
 
 ## [CONTEXT: khi_ap]
 ### Khu vực quy chế bảo quản & cụm điều khiển động

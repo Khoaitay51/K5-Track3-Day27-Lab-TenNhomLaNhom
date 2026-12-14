@@ -41,6 +41,14 @@ _ACTION_TYPE_ALIASES: dict[str, str] = {
 _CANCEL_REGION_RE = re.compile(r"\bhủy\b|\bhuy\b|cancel|đổi\s*ấn\s*bản\s*khác", re.IGNORECASE)
 _OTP_SUBMIT_RE = re.compile(r"xác\s*nhận.*otp|gửi.*otp|submit.*otp|nộp\s*mã", re.IGNORECASE)
 _PROCEED_OTP_RE = re.compile(r"(?:đã\s*có\s*biên\s*lai|tiếp\s*tục|đi\s*tiếp).*otp", re.IGNORECASE)
+_LAMP_BTN_RE = re.compile(r"đèn|chiếu\s*sáng|giật\s*dây|công\s*tắc|lamp|light", re.IGNORECASE)
+_LOCKBOX_BTN_RE = re.compile(r"hộp\s*kh(?:oá|óa|oa)|ổ\s*kh(?:oá|óa|oa)", re.IGNORECASE)
+_WHEEL_BTN_RE = re.compile(r"bánh\s*số\s*[123]", re.IGNORECASE)
+_SHELF_SLOT_BTN_RE = re.compile(r"(?:vật\s*phẩm|ấn\s*bản|ô|kệ).*vị\s*trí\s*\d|vị\s*trí\s*\d$", re.IGNORECASE)
+_SEEN_SLIP_LINE_RE = re.compile(
+    r"-\s*\[[^\]]*(?:tờ\s*dặn|phiếu\s*(?:dặn|yêu\s*cầu|mô\s*tả)|ghi\s*chú\s*thủ\s*thư)[^\]]*\]\s*:\s*(.+)",
+    re.IGNORECASE,
+)
 
 
 def _fallback_repair_model(primary_model: str) -> str:
@@ -109,11 +117,62 @@ def _match_select_option(raw_val: str, options: list[Any]) -> str | None:
     return None
 
 
+def _extract_slip_description_from_prompt(user_text: str) -> str:
+    """Trích nguyên văn nội dung Tờ dặn đã lưu trong `<room_context>` (nếu có) để tránh làm hỏng `self.mem['request']`."""
+    m = _SEEN_SLIP_LINE_RE.search(user_text or "")
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    m_req = re.search(r"(?:lấy\s*giúp|nhờ\s*bạn|rút\s*giúp|tìm\s*giúp)[^:]*:\s*(.+)", raw, re.IGNORECASE)
+    if m_req:
+        cleaned = re.sub(r"\s*—\s*Bác\s*Thủ\s*Thư.*$", "", m_req.group(1)).strip()
+        if len(cleaned) >= 20:
+            return cleaned
+    return raw
+
+
+def _deterministic_lamp_or_close_fallback(refs: list[Mapping[str, Any]], reason: str) -> dict[str, Any]:
+    """Khi LLM cố gọi `visual_triage_shelf` lúc kệ chưa bật đèn (0 ảnh), chuyển an toàn sang đóng cận cảnh hoặc bật đèn."""
+    close_btn = next(
+        (r for r in refs if str(r.get("role") or "") == "button" and str(r.get("name") or "").startswith("Cất lại:")),
+        None,
+    )
+    if close_btn is not None:
+        return {
+            "type": "click_ref",
+            "ref": str(close_btn["ref"]),
+            "name": str(close_btn["name"]),
+            "role": "button",
+            "region": str(close_btn.get("region") or ""),
+            "reason": reason,
+        }
+    lamp_btn = next(
+        (
+            r
+            for r in refs
+            if str(r.get("role") or "") == "button" and _LAMP_BTN_RE.search(str(r.get("name") or ""))
+        ),
+        None,
+    )
+    if lamp_btn is not None:
+        return {
+            "type": "click_ref",
+            "ref": str(lamp_btn["ref"]),
+            "name": str(lamp_btn["name"]),
+            "role": "button",
+            "region": str(lamp_btn.get("region") or ""),
+            "reason": reason,
+        }
+    return {"type": "wait", "reason": reason}
+
+
 def _normalize_and_validate_action(
     raw_act: Mapping[str, Any] | None,
     refs: list[Mapping[str, Any]],
+    route: Mapping[str, Any],
+    user_text: str,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Chuẩn hóa schema hành động và kiểm tra tính hợp lệ với `refs` hiện tại."""
+    """Chuẩn hóa schema hành động và kiểm tra tính hợp lệ với `refs` & trạng thái kệ ảnh hiện tại."""
     if not isinstance(raw_act, Mapping):
         return None, "Phản hồi không phải JSON object hợp lệ."
 
@@ -155,9 +214,31 @@ def _normalize_and_validate_action(
     if atype in ("wait", "done", "request_handoff", "handoff"):
         return act, None
 
+    img_refs = [r for r in refs if str(r.get("role") or "") == "img"]
+    shelf_is_lit = len(img_refs) >= 3 and bool(route.get("use_visual_decision"))
+
+    # Chốt bảo vệ Phòng Kệ Ảnh: TUYỆT ĐỐI chặn visual_triage_shelf khi đèn chưa bật (0 ảnh -> VISION_FAILED!)
     if atype == "visual_triage_shelf":
+        if not shelf_is_lit:
+            return act, (
+                "Kệ trưng bày CHƯA SÁNG (hiện có 0 phần tử role='img' trong interactive_refs, use_visual_decision=false). "
+                "Gọi visual_triage_shelf lúc này sẽ bị lỗi không nhận ra ảnh! "
+                "Hãy đóng cận cảnh ('Cất lại: ...') nếu đang mở, rồi bấm nút Đèn trong phòng để bật sáng kệ trước."
+            )
+        slip_desc = _extract_slip_description_from_prompt(user_text)
         q = str(act.get("query") or act.get("target_description") or act.get("value") or "").strip()
-        if q:
+        # Nếu chưa mở Tờ dặn lần nào và query quá ngắn/chung chung -> nhắc mở Tờ dặn trước
+        if not slip_desc and len(q) < 25 and "(chưa mở cận cảnh nào" in (user_text or ""):
+            return act, (
+                "Bạn chưa mở đọc Tờ dặn / phiếu yêu cầu để biết mô tả bìa vật phẩm cần tìm. "
+                "Hãy bấm mở Tờ dặn đọc mô tả trước khi gọi visual_triage_shelf."
+            )
+        # Bảo vệ self.mem['request'] của runtime: nếu query của LLM ngắn/chung chung, thay bằng nguyên văn từ Tờ dặn (hoặc xóa khóa query ngắn)
+        if slip_desc and len(q) < len(slip_desc) * 0.6:
+            act["query"] = slip_desc
+        elif len(q) < 25:
+            act.pop("query", None)
+        else:
             act["query"] = q
         return act, None
 
@@ -166,6 +247,12 @@ def _normalize_and_validate_action(
         digits = re.sub(r"\D", "", raw_code)
         if len(digits) != 3:
             return act, f"set_lock_wheels cần 'code' gồm đúng 3 chữ số (hiện nhận {raw_code!r})."
+        has_wheels_open = any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs)
+        if refs and not has_wheels_open:
+            return act, (
+                "Cận cảnh Ổ khóa 3 bánh số hiện chưa mở trên trang (chưa thấy các nút 'Bánh số 1..3' trong interactive_refs). "
+                "Hãy bấm mở Hộp khóa đồng trước rồi mới gọi set_lock_wheels."
+            )
         act["code"] = digits
         return act, None
 
@@ -218,6 +305,19 @@ def _normalize_and_validate_action(
     act["name"] = m_name
     if m_role:
         act["role"] = m_role
+
+    # Chặn chọn mù sách trên kệ khi đèn đã sáng nhưng chưa gọi visual_triage_shelf
+    if (
+        atype == "click_ref"
+        and shelf_is_lit
+        and _SHELF_SLOT_BTN_RE.search(m_name)
+        and '"visual_triage_shelf_available": true' in (user_text or "").lower()
+        and "vision_shelf_result" not in (user_text or "")
+    ):
+        return act, (
+            f"Không được bấm chọn mù {m_name!r} khi chưa gọi công cụ thị giác! "
+            "Kệ ảnh đã sáng (visual_triage_shelf_available=true), hãy gọi visual_triage_shelf trước để xác định đúng SLOT."
+        )
 
     same_name_role = [
         r for r in refs
@@ -283,7 +383,7 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi bước suy luận qua `llm_tools` (1 lượt chuẩn, tự phục hồi khi JSON lỗi / `LLMContentError`)."""
+    """Thực thi bước suy luận qua `llm_tools` (1 lượt chuẩn, tự phục hồi khi JSON lỗi / gọi thị giác sớm)."""
     raw_refs = snapshot.get("refs") or []
     refs: list[Mapping[str, Any]] = [r for r in raw_refs if isinstance(r, Mapping)]
 
@@ -308,7 +408,7 @@ def run_agent_step(
             send_image=send_img,
         )
         cand1 = _parse_response_dict(resp1)
-        valid_act1, err1 = _normalize_and_validate_action(cand1, refs)
+        valid_act1, err1 = _normalize_and_validate_action(cand1, refs, route, user_text)
         if valid_act1 is not None and err1 is None:
             return valid_act1
     except Exception as exc:  # noqa: BLE001
@@ -316,12 +416,12 @@ def run_agent_step(
             raise
         err1 = f"Model gặp lỗi định dạng nội dung JSON ({str(exc)[:120]})"
 
-    # Lượt 2: Phục hồi có hướng dẫn (nâng model nếu Lượt 1 gặp LLMContentError, không đặt trần max_output_tokens thấp)
+    # Lượt 2: Phục hồi có hướng dẫn
     repair_model = _fallback_repair_model(primary_model) if cand1 is None else primary_model
     repair_prompt = (
         f"{user_text}\n\n"
-        f"[LƯU Ý SỬA LỖI ĐỊNH DẠNG HÀNH ĐỘNG]: Lượt trước chưa hợp lệ ({err1}). "
-        f"Hãy kiểm tra lại interactive_refs hiện tại và CHỈ trả về ĐÚNG 1 JSON object ngắn gọn hợp lệ."
+        f"[LƯU Ý SỬA LỖI HÀNH ĐỘNG]: Lượt trước chưa hợp lệ ({err1}). "
+        f"Hãy kiểm tra lại interactive_refs hiện tại và CHỈ trả về ĐÚNG 1 JSON object hợp lệ."
     )
     cand2: dict[str, Any] | None = None
     valid_act2: dict[str, Any] | None = None
@@ -330,20 +430,44 @@ def run_agent_step(
             system_prompt=sys_p,
             user_text=repair_prompt,
             model=repair_model,
-            reasoning_effort="none",
+            reasoning_effort="low",
             max_output_tokens=None,
             temperature=0.0,
             send_image=False,
         )
         cand2 = _parse_response_dict(resp2)
-        valid_act2, err2 = _normalize_and_validate_action(cand2, refs)
+        valid_act2, err2 = _normalize_and_validate_action(cand2, refs, route, user_text)
         if valid_act2 is not None and err2 is None:
             return valid_act2
     except Exception as exc2:  # noqa: BLE001
         if type(exc2).__name__ not in ("LLMContentError", "StepCallCapError"):
             raise
 
+    # Chốt chặn cuối $0: tuyệt đối không bao giờ trả visual_triage_shelf khi kệ chưa sáng (tránh VISION_FAILED)
+    img_refs = [r for r in refs if str(r.get("role") or "") == "img"]
+    shelf_is_lit = len(img_refs) >= 3 and bool(route.get("use_visual_decision"))
+
     for cand in (valid_act2, valid_act1, cand2, cand1):
-        if isinstance(cand, Mapping) and str(cand.get("type") or "") in VALID_ACTION_TYPES:
-            return dict(cand)
+        if not isinstance(cand, Mapping):
+            continue
+        ctype = str(cand.get("type") or "")
+        if ctype not in VALID_ACTION_TYPES:
+            continue
+        if ctype == "visual_triage_shelf" and not shelf_is_lit:
+            return _deterministic_lamp_or_close_fallback(refs, "bật đèn chiếu sáng kệ trước khi gọi thị giác")
+        if ctype == "set_lock_wheels" and refs and not any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs):
+            lock_btn = next(
+                (r for r in refs if str(r.get("role") or "") == "button" and _LOCKBOX_BTN_RE.search(str(r.get("name") or ""))),
+                None,
+            )
+            if lock_btn is not None:
+                return {
+                    "type": "click_ref",
+                    "ref": str(lock_btn["ref"]),
+                    "name": str(lock_btn["name"]),
+                    "role": "button",
+                    "region": str(lock_btn.get("region") or ""),
+                    "reason": "mở hộp khóa đồng trước khi xoay bánh số",
+                }
+        return dict(cand)
     return {"type": "wait", "reason": "quan sát lại sau lỗi phân tích JSON"}
