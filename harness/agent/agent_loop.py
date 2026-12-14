@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Callable, Mapping
 
+from harness.runtime.models_catalog import list_models
 from harness.runtime.types import Snapshot, StepContext
 
 VALID_ACTION_TYPES = frozenset({
@@ -40,6 +41,18 @@ _ACTION_TYPE_ALIASES: dict[str, str] = {
 _CANCEL_REGION_RE = re.compile(r"\bhủy\b|\bhuy\b|cancel|đổi\s*ấn\s*bản\s*khác", re.IGNORECASE)
 _OTP_SUBMIT_RE = re.compile(r"xác\s*nhận.*otp|gửi.*otp|submit.*otp|nộp\s*mã", re.IGNORECASE)
 _PROCEED_OTP_RE = re.compile(r"(?:đã\s*có\s*biên\s*lai|tiếp\s*tục|đi\s*tiếp).*otp", re.IGNORECASE)
+
+
+def _fallback_repair_model(primary_model: str) -> str:
+    try:
+        allowed = {str(m["model_id"]) for m in list_models(role_group="chat") if m.get("model_id")}
+    except Exception:  # noqa: BLE001
+        return primary_model
+    if primary_model == "gemini-2.5-flash-lite" and "gemini-3.5-flash-lite" in allowed:
+        return "gemini-3.5-flash-lite"
+    if "gemini-3.8-flash" in allowed and primary_model != "gemini-3.8-flash":
+        return "gemini-3.8-flash"
+    return primary_model
 
 
 def _extract_json_dict(text: str) -> dict[str, Any] | None:
@@ -100,10 +113,7 @@ def _normalize_and_validate_action(
     raw_act: Mapping[str, Any] | None,
     refs: list[Mapping[str, Any]],
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Chuẩn hóa schema hành động và kiểm tra tính hợp lệ với `refs` hiện tại.
-
-    Trả `(action_hop_le, None)` nếu đạt, hoặc `(ban_nhap, ly_do_loi)` nếu cần gọi lượt sửa lỗi.
-    """
+    """Chuẩn hóa schema hành động và kiểm tra tính hợp lệ với `refs` hiện tại."""
     if not isinstance(raw_act, Mapping):
         return None, "Phản hồi không phải JSON object hợp lệ."
 
@@ -114,7 +124,7 @@ def _normalize_and_validate_action(
         return act, f"Trường 'type' không hợp lệ ({raw_type!r}); phải thuộc {sorted(VALID_ACTION_TYPES)}."
     act["type"] = atype
 
-    # Chốt bảo vệ $0 cho bước OTP chủ thẻ: nếu trên trang có ô one-time-code mà LLM lỡ chọn fill/click gửi OTP -> chuyển sang request_handoff
+    # Chốt bảo vệ $0 cho bước OTP chủ thẻ
     otp_ref = next(
         (r for r in refs if str(r.get("autocomplete") or "").casefold() == "one-time-code"),
         None,
@@ -166,7 +176,6 @@ def _normalize_and_validate_action(
         act["url"] = url
         return act, None
 
-    # Các hành động tương tác với ref: click_ref, fill_ref, select_ref, check_ref
     if not refs:
         return act, None
 
@@ -202,7 +211,6 @@ def _normalize_and_validate_action(
         )
         return act, f"Không tìm thấy ref={ref_id!r} name={want_name!r} trên snapshot hiện tại. Các ref hợp lệ: {valid_preview}"
 
-    # Đồng bộ chính xác ref/name/role/region theo phần tử khớp trên snapshot
     m_role = str(matched.get("role") or "")
     m_name = str(matched.get("name") or "")
     m_region = str(matched.get("region") or "")
@@ -211,7 +219,6 @@ def _normalize_and_validate_action(
     if m_role:
         act["role"] = m_role
 
-    # Kiểm tra trùng (role, name) giữa nhiều vùng <fieldset><legend> (ví dụ 2 nút Xác nhận: Hủy vs Kích hoạt)
     same_name_role = [
         r for r in refs
         if str(r.get("role") or "") == m_role and str(r.get("name") or "") == m_name
@@ -221,7 +228,6 @@ def _normalize_and_validate_action(
         if not want_region and not m_region:
             return act, f"Nút {m_name!r} bị trùng ở nhiều vùng {distinct_regions}; bắt buộc chỉ rõ 'region'."
         effective_region = want_region or m_region
-        # Nếu LLM lỡ chọn nút trong khung Hủy khi có khung Kích hoạt song song -> yêu cầu xác nhận/sửa lại
         has_non_cancel_sibling = any(not _CANCEL_REGION_RE.search(rg) for rg in distinct_regions)
         if _CANCEL_REGION_RE.search(effective_region) and has_non_cancel_sibling:
             non_cancel_refs = [
@@ -233,7 +239,6 @@ def _normalize_and_validate_action(
                 f"Cảnh báo: bạn vừa chọn nút {m_name!r} trong khung hủy ({effective_region!r}). "
                 f"Nếu muốn kích hoạt mở khóa, hãy chọn đúng nhánh: {', '.join(non_cancel_refs)}."
             )
-        # Nếu want_region chỉ sang nhánh khác với ref_id đã truyền, ưu tiên nhánh khớp want_region
         if want_region and _normalize_ws(m_region).casefold() != want_region.casefold():
             reg_exact = [
                 r for r in same_name_role
@@ -247,7 +252,6 @@ def _normalize_and_validate_action(
     if m_region:
         act["region"] = m_region
 
-    # Tự điều chỉnh loại thao tác khớp role WAI-ARIA chuẩn
     if m_role == "combobox" and atype == "fill_ref":
         atype = "select_ref"
         act["type"] = atype
@@ -279,7 +283,7 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi bước suy luận qua `llm_tools` (1 lượt chuẩn, tự sửa lỗi tối đa 1 lượt phụ trong trần 3 calls/bước)."""
+    """Thực thi bước suy luận qua `llm_tools` (1 lượt chuẩn, tự phục hồi khi JSON lỗi / `LLMContentError`)."""
     raw_refs = snapshot.get("refs") or []
     refs: list[Mapping[str, Any]] = [r for r in raw_refs if isinstance(r, Mapping)]
 
@@ -289,43 +293,57 @@ def run_agent_step(
     primary_model = str(route.get("model") or "")
     primary_effort = str(route.get("reasoning_effort") or "default")
 
-    # Lượt 1: Gọi model theo định tuyến chuẩn với đúng compressed_prompt
-    resp1 = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=primary_model,
-        reasoning_effort=primary_effort,
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
-    cand1 = _parse_response_dict(resp1)
-    valid_act1, err1 = _normalize_and_validate_action(cand1, refs)
-    if valid_act1 is not None and err1 is None:
-        return valid_act1
+    cand1: dict[str, Any] | None = None
+    valid_act1: dict[str, Any] | None = None
+    err1: str | None = None
 
-    # Lượt 2 (chỉ chạy khi Lượt 1 lỗi JSON / sai ref / sai option / chạm nhầm khung hủy): tự sửa lỗi có hướng dẫn
+    try:
+        resp1 = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=user_text,
+            model=primary_model,
+            reasoning_effort=primary_effort,
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=send_img,
+        )
+        cand1 = _parse_response_dict(resp1)
+        valid_act1, err1 = _normalize_and_validate_action(cand1, refs)
+        if valid_act1 is not None and err1 is None:
+            return valid_act1
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ != "LLMContentError":
+            raise
+        err1 = f"Model gặp lỗi định dạng nội dung JSON ({str(exc)[:120]})"
+
+    # Lượt 2: Phục hồi có hướng dẫn (nâng model nếu Lượt 1 gặp LLMContentError, không đặt trần max_output_tokens thấp)
+    repair_model = _fallback_repair_model(primary_model) if cand1 is None else primary_model
     repair_prompt = (
         f"{user_text}\n\n"
-        f"[LƯU Ý SỬA LỖI ĐỊNH DẠNG HÀNH ĐỘNG]: Lượt trả lời trước chưa hợp lệ ({err1}). "
-        f"Hãy kiểm tra lại interactive_refs hiện tại và trả về ĐÚNG 1 JSON object hợp lệ duy nhất."
+        f"[LƯU Ý SỬA LỖI ĐỊNH DẠNG HÀNH ĐỘNG]: Lượt trước chưa hợp lệ ({err1}). "
+        f"Hãy kiểm tra lại interactive_refs hiện tại và CHỈ trả về ĐÚNG 1 JSON object ngắn gọn hợp lệ."
     )
-    resp2 = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=repair_prompt,
-        model=primary_model,
-        reasoning_effort="low" if primary_effort in ("none", "default") else primary_effort,
-        max_output_tokens=route.get("max_output_tokens") or 900,
-        temperature=0.0,
-        send_image=False,
-    )
-    cand2 = _parse_response_dict(resp2)
-    valid_act2, err2 = _normalize_and_validate_action(cand2, refs)
-    if valid_act2 is not None and err2 is None:
-        return valid_act2
+    cand2: dict[str, Any] | None = None
+    valid_act2: dict[str, Any] | None = None
+    try:
+        resp2 = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=repair_prompt,
+            model=repair_model,
+            reasoning_effort="none",
+            max_output_tokens=None,
+            temperature=0.0,
+            send_image=False,
+        )
+        cand2 = _parse_response_dict(resp2)
+        valid_act2, err2 = _normalize_and_validate_action(cand2, refs)
+        if valid_act2 is not None and err2 is None:
+            return valid_act2
+    except Exception as exc2:  # noqa: BLE001
+        if type(exc2).__name__ not in ("LLMContentError", "StepCallCapError"):
+            raise
 
-    # Fallback an toàn nếu cả 2 lượt vẫn còn cảnh báo nhẹ nhưng có type hợp lệ
     for cand in (valid_act2, valid_act1, cand2, cand1):
         if isinstance(cand, Mapping) and str(cand.get("type") or "") in VALID_ACTION_TYPES:
             return dict(cand)
-    return None
+    return {"type": "wait", "reason": "quan sát lại sau lỗi phân tích JSON"}

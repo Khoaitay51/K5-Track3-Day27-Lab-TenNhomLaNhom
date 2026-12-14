@@ -54,13 +54,16 @@ def _detect_visual_shelf(refs: list[Mapping[str, Any]]) -> bool:
     img_refs = [r for r in refs if str(r.get("role") or "") == "img"]
     if len(img_refs) < 3:
         return False
-    # Kệ trưng bày nhiều ảnh có nhãn ngắn/chỉ vị trí, thiếu mô tả chi tiết bìa vật phẩm
     undescribed = [r for r in img_refs if len(str(r.get("name") or "").split()) < 16]
     return len(undescribed) >= 3
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
-    """Chọn model chat Gemini, khối `context_id` của `SKILL.md` và cờ `use_visual_decision` thuần theo WAI-ARIA."""
+    """Chọn model chat Gemini, khối `context_id` của `SKILL.md` và cờ `use_visual_decision` thuần theo WAI-ARIA.
+
+    Lưu ý quan trọng: Luôn giữ `max_output_tokens=None` (dùng trần mặc định 4.000 của bảng model) vì
+    `output_tokens_include_reasoning=True`; đặt trần thấp sẽ cắt cụt JSON giữa chừng và gây `LLMContentError`.
+    """
     raw_refs = snapshot.get("refs") or []
     refs: list[Mapping[str, Any]] = [r for r in raw_refs if isinstance(r, Mapping)]
     alerts = list(snapshot.get("alerts") or [])
@@ -76,7 +79,6 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     textbox_count = sum(1 for r in refs if str(r.get("role") or "") == "textbox")
     combobox_count = sum(1 for r in refs if str(r.get("role") or "") == "combobox")
-    checkbox_count = sum(1 for r in refs if str(r.get("role") or "") == "checkbox")
     link_count = sum(1 for r in refs if str(r.get("role") or "") == "link")
 
     ref_labels = " \n ".join(f"{r.get('name', '')} | {r.get('region', '')}" for r in refs)
@@ -112,66 +114,51 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     else:
         context_id = None
 
-    # 2. Phân tầng model chat Gemini theo độ khó & mức rủi ro của bước hiện tại
+    # 2. Phân tầng model chat Gemini: tối ưu ổn định (S=1.0) và chi phí thấp (~0.15 × T0) không bao giờ cắt cụt JSON
     allowed_chat = _allowed_chat_ids()
     base_model = cheapest_chat_model()
     balanced_model = _pick_chat_model("gemini-3.5-flash-lite", allowed_chat, base_model)
     strong_model = _pick_chat_model("gemini-3.8-flash", allowed_chat, balanced_model)
     top_model = _pick_chat_model("gemini-4-hydrogen", allowed_chat, strong_model)
 
-    is_complex_form_or_decision = (
-        has_otp_input
-        or has_password_input
-        or has_lock_controls
-        or has_dup_buttons
-        or combobox_count >= 1
-        or textbox_count >= 2
-        or checkbox_count >= 1
-    )
-
     if failures >= 4:
         model = top_model
         effort = "medium"
-        max_out = 1600
         subgoal = "gỡ bế tắc sau nhiều lần thực thi lỗi liên tiếp"
         reason = f"consecutive_failures={failures} >= 4 -> nâng lên model mạnh nhất"
     elif failures >= 2 or upgrade_requested:
         model = strong_model
         effort = "medium"
-        max_out = 1400
         subgoal = "phục hồi trạng thái sau lỗi lặp hoặc yêu cầu nâng bậc"
         reason = f"failures={failures}, upgrade={upgrade_requested} -> nâng lên gemini-3.8-flash"
     elif (has_alert or has_aria_invalid or has_event_alert or submit_count >= 1 or failures == 1) and not has_dialog:
         model = balanced_model
         effort = "medium" if (has_alert or has_aria_invalid or failures == 1) else "low"
-        max_out = 1200
         subgoal = "xử lý cảnh báo biểu mẫu, hậu kiểm sổ giao dịch hoặc bàn giao xác thực"
         reason = "bước nhạy cảm có alert/aria-invalid/post-submit -> gemini-3.5-flash-lite"
-    elif is_complex_form_or_decision and not has_dialog:
-        model = balanced_model
-        effort = "low"
-        max_out = 900
-        subgoal = "đối chiếu dữ kiện đã xác thực, điền biểu mẫu hoặc phân giải vùng điều khiển"
-        reason = "biểu mẫu nhiều trường / khóa số / nút trùng tên -> gemini-3.5-flash-lite (low)"
-    else:
+    elif has_dialog or (use_visual and not has_lock_controls):
         model = base_model
-        effort = "none" if has_dialog else "low"
-        max_out = 600
+        effort = "none"
         subgoal = (
             "đối chiếu kệ trưng bày bằng công cụ thị giác"
             if use_visual
-            else "mở xem cận cảnh và thu thập thông tin cơ bản"
+            else "đóng hộp thoại thông báo nổi"
         )
         reason = (
-            "kệ nhiều ảnh thiếu mô tả chữ -> bật gemini-decision-1 kèm model chat nhẹ"
+            "kệ nhiều ảnh thiếu mô tả chữ -> bật gemini-decision-1 kèm model nhẹ (reasoning=none)"
             if use_visual
-            else "bước điều hướng / đọc cận cảnh đơn giản -> model chat rẻ nhất"
+            else "đóng hộp thoại đơn giản -> model chat rẻ nhất (reasoning=none)"
         )
+    else:
+        model = balanced_model
+        effort = "low"
+        subgoal = "đọc cận cảnh, đối chiếu quy chế/bộ nhớ và thao tác biểu mẫu chính xác"
+        reason = "dùng gemini-3.5-flash-lite (reasoning=low) ổn định, chi phí thấp"
 
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": max_out,
+        "max_output_tokens": None,
         "temperature": 0.0,
         "send_image": bool(use_visual),
         "use_visual_decision": bool(use_visual),

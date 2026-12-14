@@ -158,6 +158,7 @@ def _is_form_refilled(refs: list[Any], form_values: Mapping[str, Any]) -> bool:
     ):
         return False
 
+    combobox_count = 0
     has_wallet_source = False
     has_pledge_checkbox = False
     pledge_checked = False
@@ -166,14 +167,16 @@ def _is_form_refilled(refs: list[Any], form_values: Mapping[str, Any]) -> bool:
             continue
         role = str(r.get("role") or "")
         name = str(r.get("name") or "")
-        if role == "combobox" and re.search(r"nguồn\s*ví|wallet", name, re.I):
-            has_wallet_source = True
-        if role == "checkbox" and re.search(r"cam\s*kết|hoàn\s*trả|pledge", name, re.I):
+        if role == "combobox":
+            combobox_count += 1
+            if re.search(r"nguồn\s*ví|ví\s*thanh\s*toán|wallet", name, re.I):
+                has_wallet_source = True
+        if role == "checkbox":
             has_pledge_checkbox = True
             if r.get("checked") is True:
                 pledge_checked = True
 
-    if has_wallet_source and not str(form_values.get("wallet_source") or "").strip():
+    if (has_wallet_source or combobox_count >= 2) and not str(form_values.get("wallet_source") or "").strip():
         return False
     if has_pledge_checkbox and not (pledge_checked or str(form_values.get("return_pledge") or "").strip()):
         return False
@@ -206,10 +209,14 @@ def update_memory(
         )
         for r in refs
     )
-    in_wallet_context = bool(re.search(r"khay\s*ví|thẻ\s*ví|ví\s*thành\s*viên", text, re.I)) or has_wallet_ref or (
-        bool(re.search(r"tài\s*khoản\s*nhận\s*cọc", text, re.I))
-        and bool(re.search(r"mức\s*cọc", text, re.I))
-        and not is_ledger_or_cashier
+    in_wallet_context = (
+        bool(re.search(r"khay\s*ví|thẻ\s*ví|ví\s*thành\s*viên|mã\s*ví|số\s*dư\s*đầu\s*phiên", text, re.I))
+        or has_wallet_ref
+        or (
+            bool(re.search(r"tài\s*khoản\s*(?:nhận\s*cọc|thụ\s*hưởng)", text, re.I))
+            and bool(re.search(r"mức\s*cọc|tiền\s*cọc\s*quy\s*định|khoản\s*cọc\s*quy\s*định", text, re.I))
+            and not bool(re.search(r"mã\s*phiếu\s+mã\s*tem\s+số\s*tiền", text, re.I))
+        )
     )
     if in_wallet_context:
         m_recv = re.search(r"\b(TK-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b", text)
@@ -227,7 +234,7 @@ def update_memory(
             memory["wallet_receiver"] = recv_val
 
         m_amt = re.search(
-            r"(?:mức\s*cọc(?:\s*quy\s*định)?|tiền\s*cọc(?:\s*quy\s*định)?)\s*:?\s*([\d.,]+)\s*(?:đ|vnd|d\b)?",
+            r"(?:mức\s*cọc|tiền\s*cọc|khoản\s*cọc)(?:\s*quy\s*định|\s*bắt\s*buộc)?\s*:?\s*([\d.,]+)\s*(?:đ|vnd|vnđ|d\b)?",
             text,
             re.I,
         )
@@ -397,10 +404,11 @@ def update_memory(
             exact_text="form_needs_reverify",
             status="needs_reverify",
         )
+        memory["cashier_form_state"] = "needs_reverify"
         memory["_form_dirty"] = True
     else:
         recovered = (
-            (not alerts and not any_aria_invalid and refill_or_retry_status)
+            (not alerts and not any_aria_invalid and (has_form_controls or refill_or_retry_status or bool(statuses)))
             or (form_refilled_via_ctx and has_form_controls)
             or (events["room_changed"] and not alerts and not any_aria_invalid)
         )
@@ -412,7 +420,7 @@ def update_memory(
                 isinstance(vf_container, list)
                 and any(isinstance(x, Mapping) and x.get("key") == "cashier_form_state" for x in vf_container)
             )
-            if memory.get("_form_dirty") or has_form_state:
+            if memory.get("_form_dirty") or has_form_state or memory.get("cashier_form_state") == "needs_reverify":
                 _put_verified(
                     memory,
                     "cashier_form_state",
@@ -423,6 +431,7 @@ def update_memory(
                     exact_text="form_ready",
                     status="verified_active",
                 )
+                memory["cashier_form_state"] = "form_ready"
                 memory["_form_dirty"] = False
 
     return memory
