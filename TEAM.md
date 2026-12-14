@@ -8,5 +8,5 @@
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
 | Thành viên 1 | | |
-| Thành viên 2 | | |
+| Lý Thanh Lâm| 26ai.lamlt@vinuni.edu.vn| 2A202603475|
 | Thành viên 3 | | |
