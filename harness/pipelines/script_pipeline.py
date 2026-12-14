@@ -68,6 +68,6 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
         "ok": True,
         "passed": True,
         "error_code": "OK",
-        "fallback_to_agent": True,
+        "fallback_to_agent": False,
         "detail": "Đã hoàn tất Tiền Sảnh (UI v1) bằng kịch bản Playwright $0.",
     }

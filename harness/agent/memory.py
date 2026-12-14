@@ -214,16 +214,17 @@ def update_memory(
     if in_wallet_context:
         m_recv = re.search(r"\b(TK-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b", text)
         if m_recv:
+            recv_val = re.sub(r"(?:Copy|Sao\s*ch[eé]p)$", "", m_recv.group(1)).strip()
             _put_verified(
                 memory,
                 "wallet_receiver",
-                m_recv.group(1),
+                recv_val,
                 durability="durable",
                 channel="dom_text",
                 step=step,
-                exact_text=m_recv.group(0),
+                exact_text=recv_val,
             )
-            memory["wallet_receiver"] = m_recv.group(1)
+            memory["wallet_receiver"] = recv_val
 
         m_amt = re.search(
             r"(?:mức\s*cọc(?:\s*quy\s*định)?|tiền\s*cọc(?:\s*quy\s*định)?)\s*:?\s*([\d.,]+)\s*(?:đ|vnd|d\b)?",
