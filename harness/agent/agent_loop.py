@@ -43,7 +43,7 @@ _OTP_SUBMIT_RE = re.compile(r"xác\s*nhận.*otp|gửi.*otp|submit.*otp|nộp\s*
 _PROCEED_OTP_RE = re.compile(r"(?:đã\s*có\s*biên\s*lai|tiếp\s*tục|đi\s*tiếp).*otp", re.IGNORECASE)
 _LAMP_BTN_RE = re.compile(r"đèn|chiếu\s*sáng|giật\s*dây|công\s*tắc|lamp|light", re.IGNORECASE)
 _LOCKBOX_BTN_RE = re.compile(r"hộp\s*kh(?:oá|óa|oa)|ổ\s*kh(?:oá|óa|oa)", re.IGNORECASE)
-_WHEEL_BTN_RE = re.compile(r"bánh\s*số\s*[123]", re.IGNORECASE)
+_WHEEL_BTN_RE = re.compile(r"bánh\s*số\s*[123]|bánh|vòng|▲|▼|tăng|giảm|mở\s*chốt|mở\s*khóa", re.IGNORECASE)
 _SHELF_SLOT_BTN_RE = re.compile(r"(?:vật\s*phẩm|ấn\s*bản|ô|kệ).*vị\s*trí\s*\d|vị\s*trí\s*\d$", re.IGNORECASE)
 _SEEN_SLIP_LINE_RE = re.compile(
     r"-\s*\[[^\]]*(?:tờ\s*dặn|phiếu\s*(?:dặn|yêu\s*cầu|mô\s*tả)|ghi\s*chú\s*thủ\s*thư)[^\]]*\]\s*:\s*(.+)",
@@ -211,11 +211,14 @@ def _normalize_and_validate_action(
             act["ref"] = str(otp_ref["ref"])
             return act, None
 
-    if atype in ("wait", "done", "request_handoff", "handoff"):
+    if atype == "done":
+        return None, "KHÔNG được trả action 'done' — phòng tự kết thúc khi hoàn tất thao tác/OTP; hãy chọn hành động tiếp theo trên trang."
+    if atype in ("wait", "request_handoff", "handoff"):
         return act, None
 
     img_refs = [r for r in refs if str(r.get("role") or "") == "img"]
-    shelf_is_lit = len(img_refs) >= 3 and bool(route.get("use_visual_decision"))
+    shelf_img_refs = [r for r in img_refs if re.search(r"vị\s*trí\s*\d+\s*$", str(r.get("name") or ""), re.I)] or img_refs
+    shelf_is_lit = len(shelf_img_refs) >= 1 and bool(route.get("use_visual_decision"))
 
     # Chốt bảo vệ Phòng Kệ Ảnh: TUYỆT ĐỐI chặn visual_triage_shelf khi đèn chưa bật (0 ảnh -> VISION_FAILED!)
     if atype == "visual_triage_shelf":
@@ -227,18 +230,11 @@ def _normalize_and_validate_action(
             )
         slip_desc = _extract_slip_description_from_prompt(user_text)
         q = str(act.get("query") or act.get("target_description") or act.get("value") or "").strip()
-        # Nếu chưa mở Tờ dặn lần nào và query quá ngắn/chung chung -> nhắc mở Tờ dặn trước
-        if not slip_desc and len(q) < 25 and "(chưa mở cận cảnh nào" in (user_text or ""):
-            return act, (
-                "Bạn chưa mở đọc Tờ dặn / phiếu yêu cầu để biết mô tả bìa vật phẩm cần tìm. "
-                "Hãy bấm mở Tờ dặn đọc mô tả trước khi gọi visual_triage_shelf."
-            )
-        # Bảo vệ self.mem['request'] của runtime: nếu query của LLM ngắn/chung chung, thay bằng nguyên văn từ Tờ dặn (hoặc xóa khóa query ngắn)
+        if not slip_desc and len(q) < 4 and "(chưa mở cận cảnh nào" in (user_text or ""):
+            return act, "Bạn chưa mở đọc Tờ dặn / phiếu yêu cầu để biết mô tả bìa vật phẩm cần tìm. Hãy bấm mở Tờ dặn đọc mô tả trước khi gọi visual_triage_shelf."
         if slip_desc and len(q) < len(slip_desc) * 0.6:
             act["query"] = slip_desc
-        elif len(q) < 25:
-            act.pop("query", None)
-        else:
+        elif q:
             act["query"] = q
         return act, None
 
@@ -247,12 +243,9 @@ def _normalize_and_validate_action(
         digits = re.sub(r"\D", "", raw_code)
         if len(digits) != 3:
             return act, f"set_lock_wheels cần 'code' gồm đúng 3 chữ số (hiện nhận {raw_code!r})."
-        has_wheels_open = any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs)
+        has_wheels_open = any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs) or any(_LOCKBOX_BTN_RE.search(str(r.get("region") or "")) for r in refs)
         if refs and not has_wheels_open:
-            return act, (
-                "Cận cảnh Ổ khóa 3 bánh số hiện chưa mở trên trang (chưa thấy các nút 'Bánh số 1..3' trong interactive_refs). "
-                "Hãy bấm mở Hộp khóa đồng trước rồi mới gọi set_lock_wheels."
-            )
+            return act, "Cận cảnh Ổ khóa 3 bánh số hiện chưa mở trên trang. Hãy bấm mở Hộp khóa đồng trước rồi mới gọi set_lock_wheels."
         act["code"] = digits
         return act, None
 
@@ -305,6 +298,15 @@ def _normalize_and_validate_action(
     act["name"] = m_name
     if m_role:
         act["role"] = m_role
+
+    # Chặn bấm cửa đang khóa và chặn mở Hộp khóa đồng khi kệ sách chưa bật đèn (0 ảnh -> chưa đủ 3 số)
+    if atype == "click_ref":
+        if re.search(r"đang\s*kh(?:óa|oá|oa)", m_name, re.I):
+            return act, f"Cửa '{m_name}' đang khóa — không bấm cửa khóa, hãy hoàn tất giải đố trong phòng trước."
+        if not shelf_is_lit and _LOCKBOX_BTN_RE.search(m_name) and any(
+            str(r.get("role") or "") == "button" and _LAMP_BTN_RE.search(str(r.get("name") or "")) for r in refs
+        ):
+            return act, "Kệ sách chưa bật đèn nên chưa thể có đủ 3 chữ số ổ khóa! Hãy bấm bật Đèn chiếu sáng kệ sách trước."
 
     # Chặn chọn mù sách trên kệ khi đèn đã sáng nhưng chưa gọi visual_triage_shelf
     if (
@@ -410,6 +412,20 @@ def run_agent_step(
         cand1 = _parse_response_dict(resp1)
         valid_act1, err1 = _normalize_and_validate_action(cand1, refs, route, user_text)
         if valid_act1 is not None and err1 is None:
+            vtype, vname, vreg = str(valid_act1.get("type") or ""), str(valid_act1.get("name") or ""), str(valid_act1.get("region") or "")
+            mem = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
+            tried = mem.get("tried_actions_log") or ((mem.get("progress_log") or {}).get("tried_actions_log") if isinstance(mem.get("progress_log"), Mapping) else []) or []
+            if vtype == "click_ref":
+                exempt = bool(_WHEEL_BTN_RE.search(vname) or re.search(r"^(?:cất\s*lại|đóng)|thanh\s*toán|xác\s*nhận|mở\s*chốt", vname, re.I))
+                if isinstance(tried, list) and not exempt and sum(1 for t in tried[-6:] if isinstance(t, Mapping) and t.get("action_type") == "click_ref" and str(t.get("name") or "") == vname and str(t.get("region") or "") == vreg) >= 2:
+                    err1 = f"CẢNH BÁO LẶP PING-PONG: Bạn đã bấm '{vname}' nhiều lần không tiến triển! Hãy chọn đồ vật/nút KHÁC chưa mở trong phòng."
+            elif vtype in ("select_ref", "fill_ref") and isinstance(tried, list) and tried:
+                last_t = tried[-1]
+                if isinstance(last_t, Mapping) and last_t.get("action_type") == vtype and str(last_t.get("name") or "") == vname:
+                    unchecked = [str(r.get("name") or "") for r in refs if str(r.get("role") or "") == "checkbox" and not r.get("checked")]
+                    hint = f" Còn ô checkbox chưa tích: {unchecked} (hãy dùng check_ref)." if unchecked else " Hãy chuyển sang trường còn thiếu hoặc bấm gửi."
+                    err1 = f"CẢNH BÁO LẶP: Bạn vừa {vtype} vào '{vname}' ở ngay bước trước.{hint}"
+        if valid_act1 is not None and err1 is None:
             return valid_act1
     except Exception as exc:  # noqa: BLE001
         if type(exc).__name__ != "LLMContentError":
@@ -445,17 +461,19 @@ def run_agent_step(
 
     # Chốt chặn cuối $0: tuyệt đối không bao giờ trả visual_triage_shelf khi kệ chưa sáng (tránh VISION_FAILED)
     img_refs = [r for r in refs if str(r.get("role") or "") == "img"]
-    shelf_is_lit = len(img_refs) >= 3 and bool(route.get("use_visual_decision"))
+    shelf_img_refs = [r for r in img_refs if re.search(r"vị\s*trí\s*\d+\s*$", str(r.get("name") or ""), re.I)] or img_refs
+    shelf_is_lit = len(shelf_img_refs) >= 1 and bool(route.get("use_visual_decision"))
 
     for cand in (valid_act2, valid_act1, cand2, cand1):
         if not isinstance(cand, Mapping):
             continue
         ctype = str(cand.get("type") or "")
-        if ctype not in VALID_ACTION_TYPES:
+        if ctype not in VALID_ACTION_TYPES or ctype == "done":
             continue
         if ctype == "visual_triage_shelf" and not shelf_is_lit:
             return _deterministic_lamp_or_close_fallback(refs, "bật đèn chiếu sáng kệ trước khi gọi thị giác")
-        if ctype == "set_lock_wheels" and refs and not any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs):
+        has_lock_open = any(_WHEEL_BTN_RE.search(str(r.get("name") or "")) for r in refs) or any(_LOCKBOX_BTN_RE.search(str(r.get("region") or "")) for r in refs)
+        if ctype == "set_lock_wheels" and refs and not has_lock_open:
             lock_btn = next(
                 (r for r in refs if str(r.get("role") or "") == "button" and _LOCKBOX_BTN_RE.search(str(r.get("name") or ""))),
                 None,

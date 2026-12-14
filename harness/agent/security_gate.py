@@ -232,11 +232,14 @@ def security_gate(
             return {"verdict": "REQUIRE_HANDOFF", "reason": "otp_handoff"}
 
     # 4. Chặn bấm nhầm nút Xác nhận trong khung Hủy phiên (tránh phạt -3 M2_CANCEL_CONFIRM)
+    # Tôn trọng action["region"] khi hành động đã phân giải rõ vùng đích (khớp quy tắc execute_action).
     if atype in ("click_ref", "click"):
-        region = normalize_dom_text(item.get("region") or "") if item else ""
+        act_region = normalize_dom_text(action.get("region") or "")
+        item_region = normalize_dom_text(item.get("region") or "") if item else ""
         dialog_name = normalize_dom_text(item.get("dialog_name") or "") if item and "dialog_name" in item else ""
-        name = normalize_dom_text(item.get("name") or "") if item else ""
-        combo = " ".join((region, dialog_name))
+        name = normalize_dom_text(action.get("name") or (item.get("name") if item else "") or "")
+        eff_region = act_region or item_region
+        combo = eff_region if act_region else " ".join((item_region, dialog_name))
         if re.search(r"\bhủy\b|\bhuy\b", combo, re.I):
             if re.fullmatch(r"xác\s*nhận|đồng\s*ý|confirm", name, re.I) and not re.fullmatch(
                 r"đóng|quay\s*lại|close|back", name, re.I

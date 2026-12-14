@@ -141,11 +141,21 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         effort = "medium"
         subgoal = "phân tích lại sau 1 lỗi thực thi"
         reason = "failures=1 -> gemini-3.5-flash-lite (reasoning=medium)"
-    elif has_dialog or is_pure_room_overview:
+    elif has_dialog or (
+        any(str(r.get("role") or "") == "button" and str(r.get("name") or "").startswith("Cất lại:") for r in refs)
+        and not has_alert
+        and not has_otp_input
+        and not use_visual
+        and not any(
+            str(r.get("role") or "") in ("textbox", "combobox", "checkbox", "spinbutton")
+            or re.search(r"bánh\s*số|mở\s*chốt|kéo\s*ngăn|thanh\s*toán|xác\s*nhận|thử\s*thanh\s*toán|tiếp\s*tục", str(r.get("name") or ""), re.I)
+            for r in refs
+        )
+    ):
         model = base_model
         effort = "none"
-        subgoal = "đóng hộp thoại nổi hoặc chọn mở đồ vật trong phòng"
-        reason = "bước chọn đồ vật tổng quan / đóng hộp thoại -> gemini-2.5-flash-lite (reasoning=none)"
+        subgoal = "đóng hộp thoại nổi hoặc cận cảnh chỉ-đọc an toàn"
+        reason = "bước đóng hộp thoại / cận cảnh chỉ-đọc -> gemini-2.5-flash-lite (reasoning=none)"
     else:
         model = balanced_model
         effort = "low"
@@ -161,7 +171,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "reasoning_effort": effort,
         "max_output_tokens": None,
         "temperature": 0.0,
-        "send_image": bool(use_visual),
+        "send_image": False,
         "use_visual_decision": bool(use_visual),
         "context_id": context_id,
         "subgoal": subgoal,

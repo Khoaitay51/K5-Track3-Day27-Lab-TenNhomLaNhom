@@ -8,9 +8,9 @@ from typing import Any, Mapping
 from harness.runtime.types import Snapshot, StepContext
 
 MAX_PROMPT_CHARS = 60_000
-MAX_VISIBLE_TEXT_CHARS = 4_500
-RECENT_TRIED_LIMIT = 6
-RECENT_ROOM_HISTORY_LIMIT = 8
+MAX_VISIBLE_TEXT_CHARS = 2_400
+RECENT_TRIED_LIMIT = 4
+RECENT_ROOM_HISTORY_LIMIT = 5
 
 _TAG_BLOCK_RE_CACHE: dict[str, re.Pattern[str]] = {}
 _INTERACTIVE_REFS_RE = re.compile(r"(interactive_refs:\s*\n)(\[.*\])(\s*</current_snapshot>)", re.DOTALL)
