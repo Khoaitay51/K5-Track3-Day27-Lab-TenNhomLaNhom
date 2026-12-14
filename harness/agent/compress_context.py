@@ -1,9 +1,170 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+MAX_PROMPT_CHARS = 60_000
+MAX_VISIBLE_TEXT_CHARS = 4_500
+RECENT_TRIED_LIMIT = 6
+RECENT_ROOM_HISTORY_LIMIT = 8
+
+_TAG_BLOCK_RE_CACHE: dict[str, re.Pattern[str]] = {}
+_INTERACTIVE_REFS_RE = re.compile(r"(interactive_refs:\s*\n)(\[.*\])(\s*</current_snapshot>)", re.DOTALL)
+_VISIBLE_TEXT_RE = re.compile(r"(visible_text:\s*\n)(.*?)(\n\s*interactive_refs:)", re.DOTALL)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_WHEEL_HIST_RE = re.compile(r"Bánh số\s*[123]:\s*(?:tăng|giảm)", re.IGNORECASE)
+
+
+def _tag_re(tag: str) -> re.Pattern[str]:
+    pat = _TAG_BLOCK_RE_CACHE.get(tag)
+    if pat is None:
+        pat = re.compile(rf"(<{tag}>\s*\n?)(.*?)(\n?\s*</{tag}>)", re.DOTALL)
+        _TAG_BLOCK_RE_CACHE[tag] = pat
+    return pat
+
+
+def _compact_json_str(raw: str) -> str | None:
+    try:
+        parsed = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    return json.dumps(parsed, ensure_ascii=False, separators=(", ", ": "))
+
+
+def _compress_simple_json_tag(prompt: str, tag: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        body = m.group(2).strip()
+        # Giữ dòng ghi chú đầu khối (nếu có, ví dụ UNVERIFIED_HEADER trước mảng/dict JSON)
+        prefix = ""
+        json_part = body
+        if body and body[0] not in "{[":
+            nl = body.find("\n")
+            if nl != -1 and body[nl + 1 :].lstrip()[:1] in ("{", "["):
+                prefix = body[:nl].strip() + "\n"
+                json_part = body[nl + 1 :].strip()
+        compacted = _compact_json_str(json_part)
+        if compacted is None:
+            return m.group(0)
+        return f"<{tag}>\n{prefix}{compacted}\n</{tag}>"
+
+    return _tag_re(tag).sub(_repl, prompt, count=1)
+
+
+def _compress_progress_log(prompt: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        body = m.group(2).strip()
+        try:
+            data = json.loads(body)
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+        if not isinstance(data, dict):
+            return m.group(0)
+
+        tried = data.get("tried_actions_log")
+        if isinstance(tried, list):
+            total = len(tried)
+            recent = tried[-RECENT_TRIED_LIMIT:]
+            slim_tried: list[Any] = []
+            for item in recent:
+                if not isinstance(item, Mapping):
+                    slim_tried.append(item)
+                    continue
+                entry: dict[str, Any] = {
+                    "step": item.get("step"),
+                    "action_type": item.get("action_type"),
+                    "name": item.get("name"),
+                    "gate_verdict": item.get("gate_verdict"),
+                    "ok": item.get("ok"),
+                }
+                if item.get("region") and item.get("region") != "Căn phòng":
+                    entry["region"] = item.get("region")
+                if item.get("error_code") and item.get("error_code") != "OK":
+                    entry["error_code"] = item.get("error_code")
+                if item.get("detail"):
+                    entry["detail"] = str(item.get("detail"))[:120]
+                slim_tried.append(entry)
+            data = dict(data)
+            if total > RECENT_TRIED_LIMIT:
+                data["tried_actions_total"] = total
+            data["tried_actions_log"] = slim_tried
+
+        compacted = json.dumps(data, ensure_ascii=False, separators=(", ", ": "))
+        return f"<progress_log>\n{compacted}\n</progress_log>"
+
+    return _tag_re("progress_log").sub(_repl, prompt, count=1)
+
+
+def _compress_room_context(prompt: str) -> str:
+    marker = "Lịch sử hành động gần nhất trong phòng:\n"
+
+    def _repl(m: re.Match[str]) -> str:
+        body = m.group(2)
+        idx = body.find(marker)
+        if idx == -1:
+            return m.group(0)
+        head = body[: idx + len(marker)]
+        hist_raw = [ln.rstrip() for ln in body[idx + len(marker) :].strip().splitlines() if ln.strip()]
+        if not hist_raw:
+            return m.group(0)
+
+        # Gộp các dòng xoay bánh số liên tiếp để tránh tốn token lặp lại
+        deduped: list[str] = []
+        wheel_count = 0
+        for ln in hist_raw:
+            if _WHEEL_HIST_RE.search(ln):
+                wheel_count += 1
+                continue
+            if wheel_count > 0:
+                deduped.append(f"✓ ĐÃ CHẠY: xoay bánh số khóa ({wheel_count} bước)")
+                wheel_count = 0
+            deduped.append(ln)
+        if wheel_count > 0:
+            deduped.append(f"✓ ĐÃ CHẠY: xoay bánh số khóa ({wheel_count} bước)")
+
+        trimmed = deduped[-RECENT_ROOM_HISTORY_LIMIT:]
+        new_body = (head + "\n".join(trimmed)).strip()
+        return f"<room_context>\n{new_body}\n</room_context>"
+
+    return _tag_re("room_context").sub(_repl, prompt, count=1)
+
+
+def _compress_snapshot_block(prompt: str) -> str:
+    def _repl_text(m: re.Match[str]) -> str:
+        lines = [ln.strip() for ln in m.group(2).splitlines()]
+        cleaned_lines: list[str] = []
+        prev_blank = False
+        for ln in lines:
+            if not ln:
+                if not prev_blank and cleaned_lines:
+                    cleaned_lines.append("")
+                prev_blank = True
+                continue
+            prev_blank = False
+            if not cleaned_lines or cleaned_lines[-1] != ln:
+                cleaned_lines.append(ln)
+        txt = "\n".join(cleaned_lines).strip()
+        if len(txt) > MAX_VISIBLE_TEXT_CHARS:
+            txt = txt[:MAX_VISIBLE_TEXT_CHARS] + " …"
+        return f"{m.group(1)}{txt}\n{m.group(3)}"
+
+    out = _VISIBLE_TEXT_RE.sub(_repl_text, prompt, count=1)
+
+    def _repl_refs(m: re.Match[str]) -> str:
+        try:
+            refs_list = json.loads(m.group(2))
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+        if not isinstance(refs_list, list):
+            return m.group(0)
+        one_line_items = [json.dumps(item, ensure_ascii=False, separators=(", ", ": ")) for item in refs_list]
+        joined = "[\n" + ",\n".join(one_line_items) + "\n]" if one_line_items else "[]"
+        return f"{m.group(1)}{joined}\n</current_snapshot>"
+
+    return _INTERACTIVE_REFS_RE.sub(_repl_refs, out, count=1)
 
 
 def compress_context(
@@ -12,27 +173,21 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
+    """Tinh gọn `default_prompt`: nén JSON 1 dòng, cắt lịch sử hành động cũ trong `<progress_log>`, giữ nguyên 100% dữ kiện và `refs`."""
     _ = (snapshot, route, ctx)
-    return default_prompt
+    if not isinstance(default_prompt, str) or not default_prompt.strip():
+        return default_prompt
+
+    out = default_prompt
+    for tag in ("delegation", "verified_facts", "unverified_hypotheses", "route_and_tools"):
+        out = _compress_simple_json_tag(out, tag)
+    out = _compress_progress_log(out)
+    out = _compress_room_context(out)
+    out = _compress_snapshot_block(out)
+    out = _MULTI_BLANK_RE.sub("\n\n", out).strip()
+
+    if not out:
+        return default_prompt[:MAX_PROMPT_CHARS]
+    if len(out) > MAX_PROMPT_CHARS:
+        out = out[:MAX_PROMPT_CHARS]
+    return out
